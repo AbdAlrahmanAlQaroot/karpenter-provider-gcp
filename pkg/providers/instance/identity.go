@@ -44,9 +44,10 @@ type InstanceIdentity struct {
 }
 
 // GetIdentity returns authoritative identity evidence for the VM with this name
-// in the configured project and zone. A VM that does not exist returns
-// (nil, nil) so callers can leave the request pending instead of retrying a
-// request that can no longer be satisfied.
+// in the configured project and zone. A VM that does not exist, or that has no
+// vTPM identity because the vTPM is disabled, returns (nil, nil) so callers can
+// leave the request pending instead of retrying a request that can no longer be
+// satisfied.
 func (p *DefaultProvider) GetIdentity(ctx context.Context, zone, name string) (*InstanceIdentity, error) {
 	projectNumber, err := p.gkeProvider.ProjectNumber(ctx)
 	if err != nil {

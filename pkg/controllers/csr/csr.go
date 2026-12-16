@@ -635,7 +635,7 @@ func (c *Controller) lookupAttestationIdentity(ctx context.Context, nodeClaim *k
 		return nil, &retryableError{fmt.Errorf("reading the identity of instance %q: %w", instanceName, err)}
 	}
 	if identity == nil {
-		return nil, fmt.Errorf("instance %q for NodeClaim %q does not exist", instanceName, nodeClaim.Name)
+		return nil, fmt.Errorf("instance %q for NodeClaim %q does not exist or has no vTPM identity", instanceName, nodeClaim.Name)
 	}
 	if identity.ProjectID != proof.vm.ProjectID || identity.ProjectNumber != proof.vm.ProjectNumber {
 		return nil, fmt.Errorf("VM IDENTITY project does not match the configured cluster project")
