@@ -595,19 +595,18 @@ func (c *Controller) verifyAttestedIdentity(ctx context.Context, nodeClaim *karp
 }
 
 // validateInstanceOrganization binds a requested gke:instance organization to the
-// verified VM incarnation. The organization names a project number, zone and
-// instance ID that the approved certificate carries into the node's authenticated
-// groups, so all three must match authoritative identity rather than only the zone.
+// verified VM incarnation. The organization is a literal group name that the
+// approved certificate carries into the node's authenticated groups, so it has to
+// equal the name formatted from the verified project number, zone and instance ID.
+// Comparing parsed numbers instead would accept spellings such as leading zeros
+// that name a different group.
 func validateInstanceOrganization(subject kubeletClientSubject, projectNumber uint64, zone string, numericID uint64) error {
 	if subject.instanceOrg == "" {
 		return nil
 	}
-	orgProject, orgZone, orgID, err := parseInstanceOrg(subject.instanceOrg)
-	if err != nil {
-		return err
-	}
-	if orgProject != projectNumber || orgZone != zone || orgID != numericID {
-		return fmt.Errorf("subject organization %q does not match the verified instance %d/%s/%d", subject.instanceOrg, projectNumber, zone, numericID)
+	want := fmt.Sprintf("%s%d:%s:%d", instanceOrgPrefix, projectNumber, zone, numericID)
+	if subject.instanceOrg != want {
+		return fmt.Errorf("subject organization %q does not match the verified instance organization %q", subject.instanceOrg, want)
 	}
 	return nil
 }
@@ -799,20 +798,6 @@ func parseKubeletClientSubject(commonName string, organizations []string) (kubel
 		*field = o
 	}
 	return subject, nil
-}
-
-// parseInstanceOrg parses O=gke:instance:<project-number>:<zone>:<instance-id>.
-func parseInstanceOrg(org string) (projectNumber uint64, zone string, numericID uint64, err error) {
-	parts := strings.Split(strings.TrimPrefix(org, instanceOrgPrefix), ":")
-	if len(parts) != 3 {
-		return 0, "", 0, fmt.Errorf("subject organization %q is not a complete GCE instance identity", org)
-	}
-	projectNumber, projectErr := strconv.ParseUint(parts[0], 10, 64)
-	numericID, idErr := strconv.ParseUint(parts[2], 10, 64)
-	if projectErr != nil || idErr != nil || projectNumber == 0 || numericID == 0 || parts[1] == "" {
-		return 0, "", 0, fmt.Errorf("subject organization %q is not a complete GCE instance identity", org)
-	}
-	return projectNumber, parts[1], numericID, nil
 }
 
 func parseProviderID(providerID string) (project, zone, instance string) {

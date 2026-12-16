@@ -457,6 +457,16 @@ func TestAuthorizeKubeletClientCSR(t *testing.T) {
 			},
 		},
 		{
+			name: "attested initial enrollment requesting the instance organization with leading zeros",
+			csr: func(t *testing.T, fixture *attestationFixture) *certv1.CertificateSigningRequest {
+				return bootstrapCSR(fixture.requestWithOrganizations(t, []string{"system:nodes", nodePoolOrg,
+					"gke:instance:0123456789:us-central1-a:0987654321"}))
+			},
+			claims: func(t *testing.T, fixture *attestationFixture) []karpv1.NodeClaim {
+				return []karpv1.NodeClaim{claimForFixture(t, "pending")}
+			},
+		},
+		{
 			name: "attested initial enrollment requesting an incomplete instance organization",
 			csr: func(t *testing.T, fixture *attestationFixture) *certv1.CertificateSigningRequest {
 				return bootstrapCSR(fixture.requestWithOrganizations(t, []string{"system:nodes", nodePoolOrg,
@@ -921,12 +931,12 @@ func TestParseProviderID(t *testing.T) {
 	}
 }
 
-func TestParseInstanceOrg(t *testing.T) {
-	projectNumber, zone, numericID, err := parseInstanceOrg(instanceOrg)
-	require.NoError(t, err)
-	require.Equal(t, attestationVM.ProjectNumber, projectNumber)
-	require.Equal(t, attestationVM.Zone, zone)
-	require.Equal(t, attestationVM.ID, numericID)
+func TestValidateInstanceOrganization(t *testing.T) {
+	validate := func(org string) error {
+		return validateInstanceOrganization(kubeletClientSubject{instanceOrg: org}, attestationVM.ProjectNumber, attestationVM.Zone, attestationVM.ID)
+	}
+	require.NoError(t, validate(instanceOrg))
+	require.NoError(t, validateInstanceOrganization(kubeletClientSubject{}, attestationVM.ProjectNumber, attestationVM.Zone, attestationVM.ID), "no requested organization")
 
 	for _, org := range []string{
 		"gke:instance:123456789:us-central1-a",
@@ -935,9 +945,12 @@ func TestParseInstanceOrg(t *testing.T) {
 		"gke:instance:123456789:us-central1-a:0",
 		"gke:instance:not-a-number:us-central1-a:987654321",
 		"gke:instance:123456789:us-central1-a:987654321:extra",
+		// The same numbers spelled differently are another group name.
+		"gke:instance:0123456789:us-central1-a:987654321",
+		"gke:instance:123456789:us-central1-a:0987654321",
+		"gke:instance:+123456789:us-central1-a:987654321",
 	} {
-		_, _, _, err := parseInstanceOrg(org)
-		require.Error(t, err, "incomplete or non-numeric instance organization %q must be rejected", org)
+		require.Error(t, validate(org), "organization %q is not the verified instance's group name", org)
 	}
 }
 
