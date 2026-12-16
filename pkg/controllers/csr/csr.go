@@ -616,13 +616,13 @@ func validateInstanceOrganization(subject kubeletClientSubject, projectNumber ui
 // VM incarnation. The expected values never come from the proof itself.
 func validateProofIdentity(proof attestationProof, project, zone, instanceName string, recordedID uint64) error {
 	if proof.vm.Name != instanceName || proof.vm.Zone != zone {
-		return fmt.Errorf("VM IDENTITY %s/%s does not match the requested instance %s/%s", proof.vm.ProjectID, proof.vm.Zone, project, zone)
+		return fmt.Errorf("VM IDENTITY %s/%s does not match the requested instance %s/%s", proof.vm.Zone, proof.vm.Name, zone, instanceName)
 	}
 	if proof.vm.ProjectID != project {
-		return fmt.Errorf("VM IDENTITY project %q does not match the configured project %q", proof.vm.ProjectID, project)
+		return fmt.Errorf("VM IDENTITY project %q does not match the project %q of the NodeClaim's provider ID", proof.vm.ProjectID, project)
 	}
 	if proof.vm.ID != recordedID {
-		return fmt.Errorf("VM IDENTITY instance %d does not match the recorded launch instance %d of NodeClaim %q", proof.vm.ID, recordedID, instanceName)
+		return fmt.Errorf("VM IDENTITY instance %d does not match the recorded launch instance %d of VM %q", proof.vm.ID, recordedID, instanceName)
 	}
 	return nil
 }
