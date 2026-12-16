@@ -171,6 +171,9 @@ func TestAuthorizeKubeletClientCSR(t *testing.T) {
 		sarError     bool
 		wantApproved bool
 		wantRetry    bool
+		// wantTerminal means the request is never looked at again: its own content
+		// rules it out, so Reconcile returns neither an error nor a recheck delay.
+		wantTerminal bool
 		wantRequest  string
 	}{
 		{
@@ -489,7 +492,8 @@ func TestAuthorizeKubeletClientCSR(t *testing.T) {
 			},
 		},
 		{
-			name: "attestation key belongs to another VM",
+			name:         "attestation key belongs to another VM",
+			wantTerminal: true,
 			csr: func(t *testing.T, fixture *attestationFixture) *certv1.CertificateSigningRequest {
 				return bootstrapCSR(encodePEMBlocks(fixture.blocks(t)))
 			},
@@ -502,7 +506,8 @@ func TestAuthorizeKubeletClientCSR(t *testing.T) {
 			},
 		},
 		{
-			name: "attestation proof that does not certify the requested key",
+			name:         "attestation proof that does not certify the requested key",
+			wantTerminal: true,
 			csr: func(t *testing.T, fixture *attestationFixture) *certv1.CertificateSigningRequest {
 				other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 				require.NoError(t, err)
@@ -515,7 +520,8 @@ func TestAuthorizeKubeletClientCSR(t *testing.T) {
 			},
 		},
 		{
-			name: "attestation proof with a tampered signature",
+			name:         "attestation proof with a tampered signature",
+			wantTerminal: true,
 			csr: func(t *testing.T, fixture *attestationFixture) *certv1.CertificateSigningRequest {
 				blocks := fixture.blocks(t)
 				sig := append([]byte{}, fixture.sig...)
@@ -812,7 +818,10 @@ func TestAuthorizeKubeletClientCSR(t *testing.T) {
 			controller := newTestController(t, api, identity)
 			controller.client = &csrReadClient{claims: tc.claims(t, fixture)}
 
-			_, err := controller.Reconcile(context.Background(), tc.csr(t, fixture))
+			result, err := controller.Reconcile(context.Background(), tc.csr(t, fixture))
+			if tc.wantTerminal {
+				require.Zero(t, result, "a request that fails TPM verification must not be rechecked")
+			}
 			if tc.wantRetry {
 				require.Error(t, err)
 				require.True(t, isRetryable(err), "temporary failures must stay retryable, got %v", err)

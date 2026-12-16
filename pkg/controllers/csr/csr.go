@@ -586,7 +586,12 @@ func (c *Controller) verifyAttestedIdentity(ctx context.Context, nodeClaim *karp
 	if err != nil {
 		return fmt.Errorf("reading the attestation key of instance %q: %w", instanceName, err)
 	}
-	return verifyAttestationProof(proof, request, attestationKey)
+	// The attestation key of a VM ID never changes, so a proof that fails against
+	// it cannot start verifying later.
+	if err := verifyAttestationProof(proof, request, attestationKey); err != nil {
+		return &invalidRequestError{err}
+	}
+	return nil
 }
 
 // validateInstanceOrganization binds a requested gke:instance organization to the
