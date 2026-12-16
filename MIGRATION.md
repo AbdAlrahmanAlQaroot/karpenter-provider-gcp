@@ -36,7 +36,7 @@ Launched, registered NodeClaims without a valid ID report drift `InstanceIncarna
 
 > **Temporary bridge:** incarnation drift is planned for removal after v0.10, once upgrades from pre-incarnation versions must first roll their nodes through v0.10. It is not an automatic version cutoff.
 
-Clusters with Shielded GKE Nodes disabled keep the weaker legacy path described in [Kubelet enrollment on clusters with Shielded GKE Nodes disabled](#kubelet-enrollment-on-clusters-with-shielded-gke-nodes-disabled).
+Clusters with Shielded GKE Nodes disabled keep the weaker legacy path described in [Kubelet enrollment on clusters with Shielded GKE Nodes disabled](#kubelet-enrollment-on-clusters-with-shielded-gke-nodes-disabled). The drift rule still applies to every existing node there: registered claims without a recorded VM ID report `InstanceIncarnationDrift` and are replaced once, which leaves every claim with a recorded ID. Plan this roll, and pilot it with the same `nodes: "0"` budget, even though attested enrollment is not required.
 
 **Validated** on one profile (Shielded GKE 1.36.4, COS/amd64, one dynamic NodePool): upgrading from v0.8.3 marks the old node drifted, a `nodes: "0"` budget holds the replacement back, and once relaxed the replacement enrolls with an attested CSR. **Not validated:** the legacy path on real GKE, static pools, certificate rotation, drain-time re-enrollment, other images, architectures and GKE versions. See [Proposal 0015](proposals/0015-gce-instance-bound-csr-approval.md).
 
