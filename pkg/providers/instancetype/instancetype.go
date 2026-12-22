@@ -232,7 +232,11 @@ func (p *DefaultProvider) isPlausibleMemory(ctx context.Context, instanceType st
 	if err := p.validateState(); err != nil {
 		return false, err
 	}
-	machineMemory := int64(p.instanceTypesByName[instanceType].GetMemoryMb()) * 1024 * 1024
+	machineType, ok := p.instanceTypesByName[instanceType]
+	if !ok {
+		return false, fmt.Errorf("instance type %s not found", instanceType)
+	}
+	machineMemory := int64(machineType.GetMemoryMb()) * 1024 * 1024
 	return observed.Value() <= machineMemory && observed.Value() >= machineMemory*minDiscoveredMemoryPercent/100, nil
 }
 

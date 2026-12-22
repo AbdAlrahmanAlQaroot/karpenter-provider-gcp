@@ -1981,7 +1981,7 @@ func TestListRaisesUnderestimatedMemoryCapacity(t *testing.T) {
 	}
 }
 
-func registerCapacity(ctx context.Context, t *testing.T, p *DefaultProvider, nodeClass *v1alpha1.GCENodeClass, nodeType, claimType string, memory int64) {
+func registerCapacity(ctx context.Context, t *testing.T, p *DefaultProvider, nodeClass *v1alpha1.GCENodeClass, nodeType string, memory int64) {
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: nodeType}},
 		Status: corev1.NodeStatus{Capacity: corev1.ResourceList{
@@ -1989,7 +1989,7 @@ func registerCapacity(ctx context.Context, t *testing.T, p *DefaultProvider, nod
 		}},
 	}
 	nodeClaim := &karpv1.NodeClaim{
-		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: claimType}},
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: "n2-standard-4"}},
 		Status:     karpv1.NodeClaimStatus{ImageID: "projects/p/global/images/current"},
 	}
 	require.NoError(t, p.UpdateInstanceTypeCapacityFromNode(ctx, node, nodeClaim, nodeClass))
@@ -2018,7 +2018,7 @@ func TestDiscoveredMemoryCapacityBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newTestProvider()
 
-			registerCapacity(ctx, t, p, nodeClass, "n2-standard-4", "n2-standard-4", tc.observed)
+			registerCapacity(ctx, t, p, nodeClass, "n2-standard-4", tc.observed)
 
 			instanceTypes, err := p.List(ctx, nodeClass)
 			require.NoError(t, err)
@@ -2034,7 +2034,7 @@ func TestDiscoveredMemoryCapacityFollowsNodeClaimInstanceType(t *testing.T) {
 	nodeClass := &v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}}}
 	p := newTestProvider()
 
-	registerCapacity(ctx, t, p, nodeClass, "e2-micro", "n2-standard-4", 15*1024*1024*1024)
+	registerCapacity(ctx, t, p, nodeClass, "e2-micro", 15*1024*1024*1024)
 
 	instanceTypes, err := p.List(ctx, nodeClass)
 	require.NoError(t, err)
@@ -2069,7 +2069,7 @@ func TestDiscoveredMemoryCapacityRecomputesEvictionThreshold(t *testing.T) {
 	require.Equal(t, tenPercent(estimate), eviction)
 
 	const observed = int64(16000) * 1024 * 1024
-	registerCapacity(ctx, t, p, nodeClass, "n2-standard-4", "n2-standard-4", observed)
+	registerCapacity(ctx, t, p, nodeClass, "n2-standard-4", observed)
 
 	capacity, eviction := evictionFor()
 	require.Equal(t, observed, capacity)
@@ -2077,16 +2077,33 @@ func TestDiscoveredMemoryCapacityRecomputesEvictionThreshold(t *testing.T) {
 }
 
 func TestDiscoveredMemoryCapacityWaitsForTheCatalog(t *testing.T) {
-	p := newTestProvider()
-	p.instanceTypesByName = nil
+	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
+	nodeClass := &v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}}}
 
-	err := p.UpdateInstanceTypeCapacityFromNode(context.Background(),
-		&corev1.Node{Status: corev1.NodeStatus{Capacity: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("15Gi")}}},
-		&karpv1.NodeClaim{
-			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: "n2-standard-4"}},
-			Status:     karpv1.NodeClaimStatus{ImageID: "projects/p/global/images/current"},
-		},
-		&v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}}})
+	for name, catalog := range map[string]map[string]*computepb.MachineType{
+		"no instance types":       nil,
+		"instance type not in it": {"e2-micro": {Name: lo.ToPtr("e2-micro"), MemoryMb: lo.ToPtr[int32](1024)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newTestProvider()
+			loaded := p.instanceTypesByName
+			p.instanceTypesByName = catalog
 
-	require.Error(t, err)
+			require.Error(t, p.UpdateInstanceTypeCapacityFromNode(ctx,
+				&corev1.Node{Status: corev1.NodeStatus{Capacity: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("15Gi")}}},
+				&karpv1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: "n2-standard-4"}},
+					Status:     karpv1.NodeClaimStatus{ImageID: "projects/p/global/images/current"},
+				},
+				nodeClass))
+
+			p.instanceTypesByName = loaded
+			registerCapacity(ctx, t, p, nodeClass, "n2-standard-4", 15*1024*1024*1024)
+			instanceTypes, err := p.List(ctx, nodeClass)
+			require.NoError(t, err)
+			require.NotEmpty(t, instanceTypes)
+			memory := instanceTypes[0].Capacity[corev1.ResourceMemory]
+			require.Equal(t, "15Gi", memory.String())
+		})
+	}
 }
