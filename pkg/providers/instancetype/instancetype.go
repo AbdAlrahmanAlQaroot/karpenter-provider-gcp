@@ -38,6 +38,7 @@ import (
 	"github.com/samber/lo"
 	"google.golang.org/api/iterator"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -49,6 +50,7 @@ import (
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/apis/v1alpha1"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/auth"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/gke"
+	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/imagefamily"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/offerings/unavailableofferings"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/providers/pricing"
 	"github.com/karpenter-gcp/karpenter-provider-gcp/pkg/utils/localssd"
@@ -59,6 +61,7 @@ const (
 	// Dynamic offerings are injected on each List call and are not stored here.
 	StaticInstanceTypesCacheTTL     = 30 * time.Hour
 	staticInstanceTypesCacheCleanup = time.Minute
+	discoveredCapacityCacheTTL      = 60 * 24 * time.Hour
 )
 
 // ZoneData contains information about a GCE zone and its availability
@@ -74,6 +77,7 @@ type Provider interface {
 	UpdateInstanceTypes(ctx context.Context) error
 	// GetMachineType returns a cached GCE machine type, if present.
 	GetMachineType(name string) *computepb.MachineType
+	UpdateInstanceTypeCapacityFromNode(ctx context.Context, node *corev1.Node, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass)
 }
 
 type DefaultProvider struct {
@@ -104,6 +108,8 @@ type DefaultProvider struct {
 
 	staticInstanceTypesCache   *cache.Cache
 	muStaticInstanceTypesCache sync.Mutex
+
+	discoveredCapacityCache *cache.Cache
 }
 
 type staticInstanceType struct {
@@ -131,6 +137,7 @@ func NewDefaultProvider(ctx context.Context, authOptions *auth.Credential, prici
 		gkeProvider:              gkeProvider,
 		kubeClient:               kubeClient,
 		staticInstanceTypesCache: cache.New(StaticInstanceTypesCacheTTL, staticInstanceTypesCacheCleanup),
+		discoveredCapacityCache:  cache.New(discoveredCapacityCacheTTL, staticInstanceTypesCacheCleanup),
 		instanceTypesOfferings:   make(map[string]sets.Set[string]),
 		firstRefreshDone:         make(chan struct{}),
 		unavailableOfferings:     unavailableOfferingsCache,
@@ -180,6 +187,45 @@ func (p *DefaultProvider) List(ctx context.Context, nodeClass *v1alpha1.GCENodeC
 	}
 
 	return p.injectOfferings(ctx, staticInstanceTypes, zones, nodeClass.Status.Images), nil
+}
+
+func (p *DefaultProvider) UpdateInstanceTypeCapacityFromNode(ctx context.Context, node *corev1.Node, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass) {
+	instanceType := node.Labels[corev1.LabelInstanceTypeStable]
+	observed := node.Status.Capacity[corev1.ResourceMemory]
+	if instanceType == "" || observed.IsZero() || nodeClaim.Status.ImageID == "" {
+		return
+	}
+	image, ok := lo.Find(nodeClass.Status.Images, func(image v1alpha1.Image) bool {
+		return imagefamily.SameImage(nodeClaim.Status.ImageID, image.SourceImage)
+	})
+	if !ok {
+		return
+	}
+	key := discoveredCapacityKey(instanceType, image.SourceImage)
+	if cached, ok := p.discoveredCapacityCache.Get(key); ok {
+		smallest := cached.(resource.Quantity)
+		if observed.Cmp(smallest) >= 0 {
+			p.discoveredCapacityCache.SetDefault(key, smallest)
+			return
+		}
+	}
+	p.discoveredCapacityCache.SetDefault(key, observed.DeepCopy())
+	log.FromContext(ctx).V(1).Info("discovered memory capacity", "instanceType", instanceType, "image", image.SourceImage, "memory", observed.String())
+}
+
+func (p *DefaultProvider) applyDiscoveredCapacity(it *cloudprovider.InstanceType, images []v1alpha1.Image) {
+	image, ok := imagefamily.FindImage(images, it.Requirements)
+	if !ok {
+		return
+	}
+	if cached, ok := p.discoveredCapacityCache.Get(discoveredCapacityKey(it.Name, image.SourceImage)); ok {
+		memory := cached.(resource.Quantity)
+		it.Capacity[corev1.ResourceMemory] = memory.DeepCopy()
+	}
+}
+
+func discoveredCapacityKey(instanceType, sourceImage string) string {
+	return instanceType + "|" + sourceImage
 }
 
 // waitForInstanceTypes blocks List until the first refresh finishes, successfully or not.
@@ -279,6 +325,7 @@ func (p *DefaultProvider) injectOfferings(ctx context.Context, staticInstanceTyp
 		it := static.DeepCopy()
 		it.Offerings = offerings
 		it.Requirements = requirements
+		p.applyDiscoveredCapacity(it, images)
 		instanceTypes = append(instanceTypes, it)
 	}
 	return instanceTypes
