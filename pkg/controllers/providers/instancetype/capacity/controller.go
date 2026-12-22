@@ -68,7 +68,9 @@ func (c *Controller) Reconcile(ctx context.Context, node *corev1.Node) (reconcil
 		}
 		return reconcile.Result{}, nil
 	}
-	c.instanceTypeProvider.UpdateInstanceTypeCapacityFromNode(ctx, node, nodeClaim, nodeClass)
+	if err := c.instanceTypeProvider.UpdateInstanceTypeCapacityFromNode(ctx, node, nodeClaim, nodeClass); err != nil {
+		return reconcile.Result{}, fmt.Errorf("updating discovered capacity, %w", err)
+	}
 	return reconcile.Result{}, nil
 }
 

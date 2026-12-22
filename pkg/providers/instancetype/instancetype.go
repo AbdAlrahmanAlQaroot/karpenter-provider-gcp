@@ -62,6 +62,7 @@ const (
 	StaticInstanceTypesCacheTTL     = 30 * time.Hour
 	staticInstanceTypesCacheCleanup = time.Minute
 	discoveredCapacityCacheTTL      = 60 * 24 * time.Hour
+	minDiscoveredMemoryPercent      = 75
 )
 
 // ZoneData contains information about a GCE zone and its availability
@@ -77,7 +78,7 @@ type Provider interface {
 	UpdateInstanceTypes(ctx context.Context) error
 	// GetMachineType returns a cached GCE machine type, if present.
 	GetMachineType(name string) *computepb.MachineType
-	UpdateInstanceTypeCapacityFromNode(ctx context.Context, node *corev1.Node, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass)
+	UpdateInstanceTypeCapacityFromNode(ctx context.Context, node *corev1.Node, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass) error
 }
 
 type DefaultProvider struct {
@@ -186,42 +187,69 @@ func (p *DefaultProvider) List(ctx context.Context, nodeClass *v1alpha1.GCENodeC
 		return nil, err
 	}
 
-	return p.injectOfferings(ctx, staticInstanceTypes, zones, nodeClass.Status.Images), nil
+	return p.injectOfferings(ctx, staticInstanceTypes, zones, nodeClass), nil
 }
 
-func (p *DefaultProvider) UpdateInstanceTypeCapacityFromNode(ctx context.Context, node *corev1.Node, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass) {
-	instanceType := node.Labels[corev1.LabelInstanceTypeStable]
+func (p *DefaultProvider) UpdateInstanceTypeCapacityFromNode(ctx context.Context, node *corev1.Node, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass) error {
+	instanceType := nodeClaim.Labels[corev1.LabelInstanceTypeStable]
 	observed := node.Status.Capacity[corev1.ResourceMemory]
 	if instanceType == "" || observed.IsZero() || nodeClaim.Status.ImageID == "" {
-		return
+		return nil
 	}
 	image, ok := lo.Find(nodeClass.Status.Images, func(image v1alpha1.Image) bool {
 		return imagefamily.SameImage(nodeClaim.Status.ImageID, image.SourceImage)
 	})
 	if !ok {
-		return
+		return nil
+	}
+	plausible, err := p.isPlausibleMemory(ctx, instanceType, observed)
+	if err != nil {
+		return err
+	}
+	if !plausible {
+		log.FromContext(ctx).V(1).Info("ignoring implausible memory capacity", "instanceType", instanceType, "node", node.Name, "memory", observed.String())
+		return nil
 	}
 	key := discoveredCapacityKey(instanceType, image.SourceImage)
 	if cached, ok := p.discoveredCapacityCache.Get(key); ok {
 		smallest := cached.(resource.Quantity)
 		if observed.Cmp(smallest) >= 0 {
 			p.discoveredCapacityCache.SetDefault(key, smallest)
-			return
+			return nil
 		}
 	}
 	p.discoveredCapacityCache.SetDefault(key, observed.DeepCopy())
 	log.FromContext(ctx).V(1).Info("discovered memory capacity", "instanceType", instanceType, "image", image.SourceImage, "memory", observed.String())
+	return nil
 }
 
-func (p *DefaultProvider) applyDiscoveredCapacity(it *cloudprovider.InstanceType, images []v1alpha1.Image) {
-	image, ok := imagefamily.FindImage(images, it.Requirements)
+func (p *DefaultProvider) isPlausibleMemory(ctx context.Context, instanceType string, observed resource.Quantity) (bool, error) {
+	if err := p.waitForInstanceTypes(ctx); err != nil {
+		return false, err
+	}
+	p.muInstanceTypesInfo.RLock()
+	defer p.muInstanceTypesInfo.RUnlock()
+	if err := p.validateState(); err != nil {
+		return false, err
+	}
+	machineMemory := int64(p.instanceTypesByName[instanceType].GetMemoryMb()) * 1024 * 1024
+	return observed.Value() <= machineMemory && observed.Value() >= machineMemory*minDiscoveredMemoryPercent/100, nil
+}
+
+func (p *DefaultProvider) applyDiscoveredCapacity(it *cloudprovider.InstanceType, nodeClass *v1alpha1.GCENodeClass) {
+	image, ok := imagefamily.FindImage(nodeClass.Status.Images, it.Requirements)
 	if !ok {
 		return
 	}
-	if cached, ok := p.discoveredCapacityCache.Get(discoveredCapacityKey(it.Name, image.SourceImage)); ok {
-		memory := cached.(resource.Quantity)
-		it.Capacity[corev1.ResourceMemory] = memory.DeepCopy()
+	cached, ok := p.discoveredCapacityCache.Get(discoveredCapacityKey(it.Name, image.SourceImage))
+	if !ok {
+		return
 	}
+	discovered := cached.(resource.Quantity)
+	memory := discovered.DeepCopy()
+	it.Capacity[corev1.ResourceMemory] = memory
+	storage := it.Capacity[corev1.ResourceEphemeralStorage]
+	it.Overhead.EvictionThreshold = evictionThreshold(&memory, &storage, it.Overhead.EvictionThreshold, nodeClass.Spec.KubeletConfiguration)
 }
 
 func discoveredCapacityKey(instanceType, sourceImage string) string {
@@ -307,7 +335,7 @@ func newStaticInstanceTypeVariants(ctx context.Context, mt *computepb.MachineTyp
 	return static, true
 }
 
-func (p *DefaultProvider) injectOfferings(ctx context.Context, staticInstanceTypes []staticInstanceType, zones []string, images []v1alpha1.Image) []*cloudprovider.InstanceType {
+func (p *DefaultProvider) injectOfferings(ctx context.Context, staticInstanceTypes []staticInstanceType, zones []string, nodeClass *v1alpha1.GCENodeClass) []*cloudprovider.InstanceType {
 	instanceTypes := []*cloudprovider.InstanceType{}
 	for _, cached := range staticInstanceTypes {
 		instanceType := cached.instanceType.Name
@@ -319,13 +347,13 @@ func (p *DefaultProvider) injectOfferings(ctx context.Context, staticInstanceTyp
 
 		requirements := computeRequirements(cached.machineType, offerings, p.authOptions.Region, cached.ssdCount, cached.gpuSharing)
 		static := cached.instanceType
-		if cached.densityAware != nil && usesDensityAwareReservation(images, requirements) {
+		if cached.densityAware != nil && usesDensityAwareReservation(nodeClass.Status.Images, requirements) {
 			static = cached.densityAware
 		}
 		it := static.DeepCopy()
 		it.Offerings = offerings
 		it.Requirements = requirements
-		p.applyDiscoveredCapacity(it, images)
+		p.applyDiscoveredCapacity(it, nodeClass)
 		instanceTypes = append(instanceTypes, it)
 	}
 	return instanceTypes

@@ -38,10 +38,12 @@ import (
 type recordingProvider struct {
 	instancetype.Provider
 	recorded []string
+	err      error
 }
 
-func (p *recordingProvider) UpdateInstanceTypeCapacityFromNode(_ context.Context, node *corev1.Node, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass) {
+func (p *recordingProvider) UpdateInstanceTypeCapacityFromNode(_ context.Context, node *corev1.Node, nodeClaim *karpv1.NodeClaim, nodeClass *v1alpha1.GCENodeClass) error {
 	p.recorded = append(p.recorded, node.Name+"/"+nodeClaim.Name+"/"+nodeClass.Name)
+	return p.err
 }
 
 type fakeKubeClient struct {
@@ -92,6 +94,19 @@ func TestReconcile(t *testing.T) {
 			require.Equal(t, tc.want, provider.recorded)
 		})
 	}
+}
+
+func TestReconcileReturnsProviderError(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}, Spec: corev1.NodeSpec{ProviderID: "gce://p/z/node"}}
+	kubeClient := &fakeKubeClient{
+		nodeClaims: []karpv1.NodeClaim{{Spec: karpv1.NodeClaimSpec{NodeClassRef: &karpv1.NodeClassReference{Group: apis.Group, Kind: "GCENodeClass", Name: "class"}}}},
+		nodeClass:  &v1alpha1.GCENodeClass{ObjectMeta: metav1.ObjectMeta{Name: "class"}},
+	}
+	provider := &recordingProvider{err: context.DeadlineExceeded}
+
+	_, err := NewController(kubeClient, provider).Reconcile(context.Background(), node)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestCapacityPredicate(t *testing.T) {

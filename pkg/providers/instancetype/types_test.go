@@ -19,6 +19,7 @@ package instancetype
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1930,8 +1931,11 @@ func TestListUsesDiscoveredMemoryCapacity(t *testing.T) {
 				corev1.ResourceMemory: *resource.NewQuantity(memory, resource.BinarySI),
 			}},
 		}
-		nodeClaim := &karpv1.NodeClaim{Status: karpv1.NodeClaimStatus{ImageID: imageID}}
-		p.UpdateInstanceTypeCapacityFromNode(ctx, node, nodeClaim, current)
+		nodeClaim := &karpv1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: "n2-standard-4"}},
+			Status:     karpv1.NodeClaimStatus{ImageID: imageID},
+		}
+		require.NoError(t, p.UpdateInstanceTypeCapacityFromNode(ctx, node, nodeClaim, current))
 	}
 
 	require.Equal(t, estimate, listedMemory(current))
@@ -1957,13 +1961,16 @@ func TestListRaisesUnderestimatedMemoryCapacity(t *testing.T) {
 	p := newTestProvider()
 	nodeClass := &v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}}}
 
-	p.UpdateInstanceTypeCapacityFromNode(ctx,
+	require.NoError(t, p.UpdateInstanceTypeCapacityFromNode(ctx,
 		&corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: "n2-standard-4"}},
 			Status:     corev1.NodeStatus{Capacity: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("15Gi")}},
 		},
-		&karpv1.NodeClaim{Status: karpv1.NodeClaimStatus{ImageID: "projects/p/global/images/current"}},
-		nodeClass)
+		&karpv1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: "n2-standard-4"}},
+			Status:     karpv1.NodeClaimStatus{ImageID: "projects/p/global/images/current"},
+		},
+		nodeClass))
 
 	instanceTypes, err := p.List(ctx, nodeClass)
 	require.NoError(t, err)
@@ -1972,4 +1979,114 @@ func TestListRaisesUnderestimatedMemoryCapacity(t *testing.T) {
 		capacity := it.Capacity[corev1.ResourceMemory]
 		require.Equal(t, "15Gi", capacity.String())
 	}
+}
+
+func registerCapacity(ctx context.Context, t *testing.T, p *DefaultProvider, nodeClass *v1alpha1.GCENodeClass, nodeType, claimType string, memory int64) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: nodeType}},
+		Status: corev1.NodeStatus{Capacity: corev1.ResourceList{
+			corev1.ResourceMemory: *resource.NewQuantity(memory, resource.BinarySI),
+		}},
+	}
+	nodeClaim := &karpv1.NodeClaim{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: claimType}},
+		Status:     karpv1.NodeClaimStatus{ImageID: "projects/p/global/images/current"},
+	}
+	require.NoError(t, p.UpdateInstanceTypeCapacityFromNode(ctx, node, nodeClaim, nodeClass))
+}
+
+func TestDiscoveredMemoryCapacityBounds(t *testing.T) {
+	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
+	nodeClass := &v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}}}
+
+	const machineMemory = int64(16384) * 1024 * 1024
+	const lowest = machineMemory / 4 * 3
+	totalBytes := float64(machineMemory)
+	estimate := machineMemory - int64(totalBytes*0.07)
+
+	for _, tc := range []struct {
+		name     string
+		observed int64
+		want     int64
+	}{
+		{"almost nothing", 10 * 1024 * 1024, estimate},
+		{"below the lowest plausible", lowest - 1, estimate},
+		{"the lowest plausible", lowest, lowest},
+		{"the machine memory", machineMemory, machineMemory},
+		{"above the machine memory", machineMemory + 1, estimate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestProvider()
+
+			registerCapacity(ctx, t, p, nodeClass, "n2-standard-4", "n2-standard-4", tc.observed)
+
+			instanceTypes, err := p.List(ctx, nodeClass)
+			require.NoError(t, err)
+			require.NotEmpty(t, instanceTypes)
+			memory := instanceTypes[0].Capacity[corev1.ResourceMemory]
+			require.Equal(t, tc.want, memory.Value())
+		})
+	}
+}
+
+func TestDiscoveredMemoryCapacityFollowsNodeClaimInstanceType(t *testing.T) {
+	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
+	nodeClass := &v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}}}
+	p := newTestProvider()
+
+	registerCapacity(ctx, t, p, nodeClass, "e2-micro", "n2-standard-4", 15*1024*1024*1024)
+
+	instanceTypes, err := p.List(ctx, nodeClass)
+	require.NoError(t, err)
+	require.NotEmpty(t, instanceTypes)
+	memory := instanceTypes[0].Capacity[corev1.ResourceMemory]
+	require.Equal(t, "15Gi", memory.String())
+}
+
+func TestDiscoveredMemoryCapacityRecomputesEvictionThreshold(t *testing.T) {
+	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
+	nodeClass := &v1alpha1.GCENodeClass{
+		Spec: v1alpha1.GCENodeClassSpec{KubeletConfiguration: &v1alpha1.KubeletConfiguration{
+			EvictionHard: map[string]v1alpha1.KubeletQuantity{"memory.available": "10%"},
+		}},
+		Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}},
+	}
+	p := newTestProvider()
+	evictionFor := func() (int64, int64) {
+		instanceTypes, err := p.List(ctx, nodeClass)
+		require.NoError(t, err)
+		require.NotEmpty(t, instanceTypes)
+		capacity := instanceTypes[0].Capacity[corev1.ResourceMemory]
+		eviction := instanceTypes[0].Overhead.EvictionThreshold[corev1.ResourceMemory]
+		reserved := instanceTypes[0].Overhead.Total()[corev1.ResourceMemory]
+		allocatable := instanceTypes[0].Allocatable()[corev1.ResourceMemory]
+		require.Equal(t, capacity.Value()-reserved.Value(), allocatable.Value())
+		return capacity.Value(), eviction.Value()
+	}
+	tenPercent := func(v int64) int64 { return int64(math.Ceil(float64(v) * 10 / 100)) }
+
+	estimate, eviction := evictionFor()
+	require.Equal(t, tenPercent(estimate), eviction)
+
+	const observed = int64(16000) * 1024 * 1024
+	registerCapacity(ctx, t, p, nodeClass, "n2-standard-4", "n2-standard-4", observed)
+
+	capacity, eviction := evictionFor()
+	require.Equal(t, observed, capacity)
+	require.Equal(t, tenPercent(observed), eviction)
+}
+
+func TestDiscoveredMemoryCapacityWaitsForTheCatalog(t *testing.T) {
+	p := newTestProvider()
+	p.instanceTypesByName = nil
+
+	err := p.UpdateInstanceTypeCapacityFromNode(context.Background(),
+		&corev1.Node{Status: corev1.NodeStatus{Capacity: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("15Gi")}}},
+		&karpv1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: "n2-standard-4"}},
+			Status:     karpv1.NodeClaimStatus{ImageID: "projects/p/global/images/current"},
+		},
+		&v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}}})
+
+	require.Error(t, err)
 }
