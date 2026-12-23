@@ -2076,6 +2076,27 @@ func TestDiscoveredMemoryCapacityRecomputesEvictionThreshold(t *testing.T) {
 	require.Equal(t, tenPercent(observed), eviction)
 }
 
+func TestDiscoveredMemoryCapacityWaitsForNodeClassImages(t *testing.T) {
+	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
+	nodeClass := &v1alpha1.GCENodeClass{}
+	p := newTestProvider()
+	node := &corev1.Node{Status: corev1.NodeStatus{Capacity: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("15Gi")}}}
+	nodeClaim := &karpv1.NodeClaim{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{corev1.LabelInstanceTypeStable: "n2-standard-4"}},
+		Status:     karpv1.NodeClaimStatus{ImageID: "projects/p/global/images/current"},
+	}
+
+	require.Error(t, p.UpdateInstanceTypeCapacityFromNode(ctx, node, nodeClaim, nodeClass))
+
+	nodeClass.Status.Images = []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}
+	require.NoError(t, p.UpdateInstanceTypeCapacityFromNode(ctx, node, nodeClaim, nodeClass))
+	instanceTypes, err := p.List(ctx, nodeClass)
+	require.NoError(t, err)
+	require.NotEmpty(t, instanceTypes)
+	memory := instanceTypes[0].Capacity[corev1.ResourceMemory]
+	require.Equal(t, "15Gi", memory.String())
+}
+
 func TestDiscoveredMemoryCapacityWaitsForTheCatalog(t *testing.T) {
 	ctx := options.ToContext(context.Background(), &options.Options{VMMemoryOverheadPercent: 0.07})
 	nodeClass := &v1alpha1.GCENodeClass{Status: v1alpha1.GCENodeClassStatus{Images: []v1alpha1.Image{{SourceImage: "projects/p/global/images/current"}}}}

@@ -194,12 +194,22 @@ func (p *DefaultProvider) UpdateInstanceTypeCapacityFromNode(ctx context.Context
 	instanceType := nodeClaim.Labels[corev1.LabelInstanceTypeStable]
 	observed := node.Status.Capacity[corev1.ResourceMemory]
 	if instanceType == "" || observed.IsZero() || nodeClaim.Status.ImageID == "" {
+		log.FromContext(ctx).V(1).Info("skipping memory capacity discovery, the instance type, memory report or boot image is missing",
+			"node", node.Name, "nodeClaim", nodeClaim.Name, "instanceType", instanceType, "imageID", nodeClaim.Status.ImageID, "memory", observed.String())
 		return nil
+	}
+	// An empty list means the image controller has not resolved the images (yet, or
+	// again). Nodes that are already registered raise no further event, so the report
+	// is retried instead of dropped.
+	if len(nodeClass.Status.Images) == 0 {
+		return fmt.Errorf("nodeclass %s has no resolved images", nodeClass.Name)
 	}
 	image, ok := lo.Find(nodeClass.Status.Images, func(image v1alpha1.Image) bool {
 		return imagefamily.SameImage(nodeClaim.Status.ImageID, image.SourceImage)
 	})
 	if !ok {
+		log.FromContext(ctx).V(1).Info("skipping memory capacity discovery, the boot image is not in the NodeClass status",
+			"node", node.Name, "nodeClaim", nodeClaim.Name, "nodeClass", nodeClass.Name, "imageID", nodeClaim.Status.ImageID)
 		return nil
 	}
 	plausible, err := p.isPlausibleMemory(ctx, instanceType, observed)
